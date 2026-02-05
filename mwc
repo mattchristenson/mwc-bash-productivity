@@ -62,33 +62,72 @@ cmd_addpath() {
     local SCRIPT_DIR
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-    # Determine shell config file
+    # Determine shell config file and whether we can use bash completion
+    # Note: We check $SHELL (user's login shell), not $BASH_VERSION/$ZSH_VERSION
+    # because this script always runs in bash due to its shebang
     local SHELL_CONFIG=""
-    if [[ -n "$ZSH_VERSION" ]] || [[ "$SHELL" == */zsh ]]; then
+    local USE_BASH_COMPLETION=false
+    if [[ "$SHELL" == */zsh ]]; then
         SHELL_CONFIG="$HOME/.zshrc"
-    elif [[ -n "$BASH_VERSION" ]] || [[ "$SHELL" == */bash ]]; then
+        USE_BASH_COMPLETION=false
+    elif [[ "$SHELL" == */bash ]]; then
         SHELL_CONFIG="$HOME/.bashrc"
+        USE_BASH_COMPLETION=true
     else
         # Default to .profile for other shells
         SHELL_CONFIG="$HOME/.profile"
+        USE_BASH_COMPLETION=false
     fi
 
     local PATH_LINE="export PATH=\"\$PATH:${SCRIPT_DIR}\""
+    local COMPLETION_LINE="[[ -f \"${SCRIPT_DIR}/mwc-completion.bash\" ]] && source \"${SCRIPT_DIR}/mwc-completion.bash\""
 
-    # Check if already in config
-    if [[ -f "$SHELL_CONFIG" ]] && grep -qF "$SCRIPT_DIR" "$SHELL_CONFIG"; then
-        echo "Path already configured in $SHELL_CONFIG"
-        echo "Directory: $SCRIPT_DIR"
-        return 0
+    # Check if PATH already in config (look for the mwc comment marker)
+    local PATH_CONFIGURED=false
+    if [[ -f "$SHELL_CONFIG" ]] && grep -qF "# mwc - Matt's workflow commands" "$SHELL_CONFIG"; then
+        PATH_CONFIGURED=true
     fi
 
-    # Add to config
-    echo "" >> "$SHELL_CONFIG"
-    echo "# mwc - Matt's workflow commands" >> "$SHELL_CONFIG"
-    echo "$PATH_LINE" >> "$SHELL_CONFIG"
+    # Check if completion already in config
+    local COMPLETION_CONFIGURED=false
+    if [[ -f "$SHELL_CONFIG" ]] && grep -qF "mwc-completion.bash" "$SHELL_CONFIG"; then
+        COMPLETION_CONFIGURED=true
+    fi
+
+    # Handle already configured cases
+    if [[ "$PATH_CONFIGURED" == true ]]; then
+        if [[ "$USE_BASH_COMPLETION" == true && "$COMPLETION_CONFIGURED" == false ]]; then
+            # Add just the completion
+            echo "$COMPLETION_LINE" >> "$SHELL_CONFIG"
+            echo "Path was already configured. Added tab completion to $SHELL_CONFIG"
+            echo ""
+            echo "Run 'source $SHELL_CONFIG' or restart your terminal to enable completion."
+            return 0
+        else
+            echo "Already configured in $SHELL_CONFIG"
+            echo "Directory: $SCRIPT_DIR"
+            return 0
+        fi
+    fi
+
+    # Add path (and completion if bash) to config
+    {
+        echo ""
+        echo "# mwc - Matt's workflow commands"
+        echo "$PATH_LINE"
+        if [[ "$USE_BASH_COMPLETION" == true ]]; then
+            echo "$COMPLETION_LINE"
+        fi
+    } >> "$SHELL_CONFIG"
 
     echo "Added to $SHELL_CONFIG:"
     echo "  $PATH_LINE"
+    if [[ "$USE_BASH_COMPLETION" == true ]]; then
+        echo "  $COMPLETION_LINE"
+    else
+        echo ""
+        echo "Note: Tab completion is only available for bash. Zsh completion not yet supported."
+    fi
     echo ""
     echo "Run 'source $SHELL_CONFIG' or restart your terminal to use 'mwc' from anywhere."
 }
@@ -430,6 +469,12 @@ EOF
     fi
 
     # Resolve aliases
+    # Check for conflicting options
+    if [[ -n "$ORG" && -n "$USER" ]]; then
+        echo "Error: Cannot specify both --org and --user" >&2
+        exit 1
+    fi
+
     if [[ -n "$ORG" ]]; then
         ORG=$(resolve_org "$ORG")
     fi
