@@ -1,0 +1,527 @@
+#!/bin/bash
+#
+# mwc - Matt's workflow commands
+#
+# Usage: mwc <command> [args...]
+#
+# Commands:
+#   create-repo <owner/repo>    Create a private GitHub repo and clone it
+#   search-repos <term> [opts]  Search GitHub repositories
+#   help                        Show this help message
+
+set -euo pipefail
+
+# Resolve org/user aliases
+resolve_org() {
+    local org="$1"
+    case "${org,,}" in  # lowercase for case-insensitive matching
+        mwc)
+            echo "mattchristenson"
+            ;;
+        rccteam)
+            echo "reliable-collaboration"
+            ;;
+        *)
+            echo "$org"
+            ;;
+    esac
+}
+
+show_help() {
+    cat << 'EOF'
+Usage: mwc <command> [args...]
+
+Matt's workflow commands - a unified CLI for common tasks.
+
+Commands:
+  addpath                              Add mwc to your PATH
+  create-repo <owner/repo> [options]   Create a private GitHub repo and clone it
+  search-repos <term> [options]        Search GitHub repositories
+  help                                 Show this help message
+
+Aliases (for owner):
+  mwc       -> mattchristenson (personal)
+  rccteam   -> reliable-collaboration (company)
+
+Examples:
+  mwc create-repo mwc/my-project              # Create in personal account
+  mwc create-repo rccteam/my-project          # Create in company org
+  mwc create-repo mwc/my-project -p           # Create as public
+  mwc create-repo mwc/my-project -n           # Create without cloning
+  mwc search-repos api -o mwc                 # Search personal repos
+
+Run 'mwc <command> --help' for more information on a command.
+EOF
+}
+
+# ============================================================================
+# addpath command
+# ============================================================================
+cmd_addpath() {
+    # Get the directory where this script lives
+    local SCRIPT_DIR
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+    # Determine shell config file
+    local SHELL_CONFIG=""
+    if [[ -n "$ZSH_VERSION" ]] || [[ "$SHELL" == */zsh ]]; then
+        SHELL_CONFIG="$HOME/.zshrc"
+    elif [[ -n "$BASH_VERSION" ]] || [[ "$SHELL" == */bash ]]; then
+        SHELL_CONFIG="$HOME/.bashrc"
+    else
+        # Default to .profile for other shells
+        SHELL_CONFIG="$HOME/.profile"
+    fi
+
+    local PATH_LINE="export PATH=\"\$PATH:${SCRIPT_DIR}\""
+
+    # Check if already in config
+    if [[ -f "$SHELL_CONFIG" ]] && grep -qF "$SCRIPT_DIR" "$SHELL_CONFIG"; then
+        echo "Path already configured in $SHELL_CONFIG"
+        echo "Directory: $SCRIPT_DIR"
+        return 0
+    fi
+
+    # Add to config
+    echo "" >> "$SHELL_CONFIG"
+    echo "# mwc - Matt's workflow commands" >> "$SHELL_CONFIG"
+    echo "$PATH_LINE" >> "$SHELL_CONFIG"
+
+    echo "Added to $SHELL_CONFIG:"
+    echo "  $PATH_LINE"
+    echo ""
+    echo "Run 'source $SHELL_CONFIG' or restart your terminal to use 'mwc' from anywhere."
+}
+
+# ============================================================================
+# create-repo command
+# ============================================================================
+cmd_create_repo() {
+    local REPO_SPEC=""
+    local DESCRIPTION=""
+    local VISIBILITY="private"
+    local CLONE=true
+
+    # Show help for create-repo
+    create_repo_help() {
+        cat << 'EOF'
+Usage: mwc create-repo <owner/repo> [options]
+
+Create a private GitHub repo and clone it locally.
+
+Arguments:
+  <owner/repo>    Repository in format owner/repo-name (owner can be an alias)
+
+Options:
+  -d, --description <desc>  Repository description
+  -p, --public              Make the repo public instead of private
+  -n, --no-clone            Don't clone the repo after creation
+  -h, --help                Show this help message
+
+Aliases:
+  mwc       -> mattchristenson (personal)
+  rccteam   -> reliable-collaboration (company)
+
+Examples:
+  mwc create-repo mwc/my-project
+  mwc create-repo rccteam/my-project -d "My awesome project"
+  mwc create-repo mwc/my-project -p -n
+EOF
+    }
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -d|--description)
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: -d/--description requires a value" >&2
+                    exit 1
+                fi
+                DESCRIPTION="$2"
+                shift 2
+                ;;
+            -p|--public)
+                VISIBILITY="public"
+                shift
+                ;;
+            -n|--no-clone)
+                CLONE=false
+                shift
+                ;;
+            -h|--help)
+                create_repo_help
+                exit 0
+                ;;
+            -*)
+                echo "Error: Unknown option $1" >&2
+                create_repo_help
+                exit 1
+                ;;
+            *)
+                if [[ -z "$REPO_SPEC" ]]; then
+                    REPO_SPEC="$1"
+                else
+                    echo "Error: Unexpected argument $1" >&2
+                    create_repo_help
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Validate repo spec
+    if [[ -z "$REPO_SPEC" ]]; then
+        echo "Error: Repository specification required (owner/repo)" >&2
+        create_repo_help
+        exit 1
+    fi
+
+    if [[ ! "$REPO_SPEC" =~ ^[^/]+/[^/]+$ ]]; then
+        echo "Error: Invalid format. Use owner/repo (e.g., mwc/my-project)" >&2
+        exit 1
+    fi
+
+    # Parse owner and repo name
+    local OWNER="${REPO_SPEC%%/*}"
+    local REPO_NAME="${REPO_SPEC#*/}"
+
+    # Resolve owner alias
+    OWNER=$(resolve_org "$OWNER")
+
+    # Validate repo name (GitHub's rules: alphanumeric, hyphens, underscores, periods)
+    if [[ ! "$REPO_NAME" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        echo "Error: Invalid repository name '${REPO_NAME}'." >&2
+        echo "Repository names can only contain letters, numbers, hyphens, underscores, and periods." >&2
+        exit 1
+    fi
+
+    # Check if gh CLI is installed
+    if ! command -v gh &> /dev/null; then
+        echo "Error: GitHub CLI (gh) is not installed." >&2
+        echo "Install it from https://cli.github.com/" >&2
+        exit 1
+    fi
+
+    # Check if authenticated
+    local AUTH_OUTPUT
+    if ! AUTH_OUTPUT=$(gh auth status 2>&1); then
+        echo "Error: Not authenticated with GitHub." >&2
+        echo "Run 'gh auth login' to authenticate." >&2
+        exit 1
+    fi
+
+    # Check for local directory conflict before doing anything
+    if [[ "$CLONE" == true ]] && [[ -e "$REPO_NAME" ]]; then
+        echo "Error: A file or directory named '${REPO_NAME}' already exists in the current directory." >&2
+        echo "Either remove it, use a different repo name, or use --no-clone." >&2
+        exit 1
+    fi
+
+    # Build the full repo path
+    local FULL_REPO="${OWNER}/${REPO_NAME}"
+    echo "Creating ${VISIBILITY} repository: ${FULL_REPO}"
+
+    # Build create args
+    local CREATE_ARGS=("--${VISIBILITY}")
+    if [[ -n "$DESCRIPTION" ]]; then
+        CREATE_ARGS+=("--description" "$DESCRIPTION")
+    fi
+
+    # Attempt to create the repository
+    local CREATE_OUTPUT
+    local CREATE_EXIT_CODE
+    CREATE_OUTPUT=$(gh repo create "$FULL_REPO" "${CREATE_ARGS[@]}" 2>&1)
+    CREATE_EXIT_CODE=$?
+
+    if [[ $CREATE_EXIT_CODE -ne 0 ]]; then
+        # Parse common error conditions
+        if echo "$CREATE_OUTPUT" | grep -qi "already exists"; then
+            echo "Error: Repository '${FULL_REPO}' already exists on GitHub." >&2
+            echo "Choose a different name or delete the existing repository first." >&2
+        elif echo "$CREATE_OUTPUT" | grep -qi "name already exists on this account"; then
+            echo "Error: Repository '${FULL_REPO}' already exists on GitHub." >&2
+            echo "Choose a different name or delete the existing repository first." >&2
+        elif echo "$CREATE_OUTPUT" | grep -qi "could not resolve to an organization"; then
+            echo "Error: Organization '${OWNER}' not found or you don't have access to it." >&2
+            echo "Check the organization name and your permissions." >&2
+        elif echo "$CREATE_OUTPUT" | grep -qi "permission"; then
+            echo "Error: You don't have permission to create repositories in '${OWNER}'." >&2
+            echo "Check your access level for this organization." >&2
+        elif echo "$CREATE_OUTPUT" | grep -qi "network\|connection\|timeout\|could not resolve host"; then
+            echo "Error: Network connectivity issue." >&2
+            echo "Check your internet connection and try again." >&2
+        elif echo "$CREATE_OUTPUT" | grep -qi "rate limit"; then
+            echo "Error: GitHub API rate limit exceeded." >&2
+            echo "Wait a few minutes and try again." >&2
+        elif echo "$CREATE_OUTPUT" | grep -qi "unauthorized\|401\|authentication"; then
+            echo "Error: Authentication failed or token expired." >&2
+            echo "Run 'gh auth login' to re-authenticate." >&2
+        else
+            echo "Error: Failed to create repository." >&2
+            echo "$CREATE_OUTPUT" >&2
+        fi
+        exit 1
+    fi
+
+    echo "Repository created: https://github.com/${FULL_REPO}"
+
+    # Clone if requested
+    if [[ "$CLONE" == true ]]; then
+        echo "Cloning repository..."
+
+        local CLONE_OUTPUT
+        local CLONE_EXIT_CODE
+        CLONE_OUTPUT=$(gh repo clone "$FULL_REPO" 2>&1)
+        CLONE_EXIT_CODE=$?
+
+        if [[ $CLONE_EXIT_CODE -ne 0 ]]; then
+            echo "Warning: Repository was created but cloning failed." >&2
+            if echo "$CLONE_OUTPUT" | grep -qi "network\|connection\|timeout\|could not resolve host"; then
+                echo "Network connectivity issue during clone." >&2
+            elif echo "$CLONE_OUTPUT" | grep -qi "already exists"; then
+                echo "Directory '${REPO_NAME}' was created during the process." >&2
+            else
+                echo "$CLONE_OUTPUT" >&2
+            fi
+            echo ""
+            echo "You can try cloning manually with:"
+            echo "  gh repo clone ${FULL_REPO}"
+            exit 1
+        fi
+
+        echo "Repository cloned to: ${REPO_NAME}/"
+        echo ""
+        echo "To enter the directory, run:"
+        echo "  cd ${REPO_NAME}"
+    fi
+}
+
+# ============================================================================
+# search-repos command
+# ============================================================================
+cmd_search_repos() {
+    local SEARCH_TERM=""
+    local ORG=""
+    local USER=""
+    local LIMIT=30
+    local FORMAT="table"
+    local INCLUDE_FORKS=false
+    local VISIBILITY=""
+
+    search_repos_help() {
+        cat << 'EOF'
+Usage: mwc search-repos <term> [options]
+
+Search for GitHub repositories matching a pattern.
+
+Options:
+  -o, --org <org>         Limit search to an organization
+  -u, --user <user>       Limit search to a user
+  -l, --limit <n>         Maximum number of results (default: 30)
+  -f, --format <format>   Output format: table, json, or names (default: table)
+  --public                Only show public repos
+  --private               Only show private repos
+  --forks                 Include forked repositories
+  -h, --help              Show this help message
+
+Aliases:
+  mwc       -> mattchristenson (personal)
+  rccteam   -> reliable-collaboration (company)
+
+Examples:
+  mwc search-repos api                     # Search all GitHub
+  mwc search-repos api -o mwc              # Search personal repos
+  mwc search-repos api -o rccteam          # Search company repos
+  mwc search-repos api -o rccteam -f json  # Output as JSON
+EOF
+    }
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -o|--org)
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: -o/--org requires a value" >&2
+                    exit 1
+                fi
+                ORG="$2"
+                shift 2
+                ;;
+            -u|--user)
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: -u/--user requires a value" >&2
+                    exit 1
+                fi
+                USER="$2"
+                shift 2
+                ;;
+            -l|--limit)
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: -l/--limit requires a value" >&2
+                    exit 1
+                fi
+                if ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "Error: --limit must be a positive integer" >&2
+                    exit 1
+                fi
+                LIMIT="$2"
+                shift 2
+                ;;
+            -f|--format)
+                if [[ -z "${2:-}" || "$2" == -* ]]; then
+                    echo "Error: -f/--format requires a value" >&2
+                    exit 1
+                fi
+                FORMAT="$2"
+                shift 2
+                ;;
+            --public)
+                VISIBILITY="public"
+                shift
+                ;;
+            --private)
+                VISIBILITY="private"
+                shift
+                ;;
+            --forks)
+                INCLUDE_FORKS=true
+                shift
+                ;;
+            -h|--help)
+                search_repos_help
+                exit 0
+                ;;
+            -*)
+                echo "Error: Unknown option $1" >&2
+                search_repos_help
+                exit 1
+                ;;
+            *)
+                if [[ -z "$SEARCH_TERM" ]]; then
+                    SEARCH_TERM="$1"
+                else
+                    echo "Error: Unexpected argument $1" >&2
+                    search_repos_help
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Validate
+    if [[ -z "$SEARCH_TERM" ]]; then
+        echo "Error: Search term is required" >&2
+        search_repos_help
+        exit 1
+    fi
+
+    # Check if gh CLI is installed
+    if ! command -v gh &> /dev/null; then
+        echo "Error: GitHub CLI (gh) is not installed. Install it from https://cli.github.com/" >&2
+        exit 1
+    fi
+
+    # Check if authenticated
+    if ! gh auth status &> /dev/null; then
+        echo "Error: Not authenticated with GitHub. Run 'gh auth login' first." >&2
+        exit 1
+    fi
+
+    # Resolve aliases
+    if [[ -n "$ORG" ]]; then
+        ORG=$(resolve_org "$ORG")
+    fi
+    if [[ -n "$USER" ]]; then
+        USER=$(resolve_org "$USER")
+    fi
+
+    # Build the search query
+    local QUERY="$SEARCH_TERM"
+
+    if [[ -n "$ORG" ]]; then
+        QUERY="$QUERY org:$ORG"
+    elif [[ -n "$USER" ]]; then
+        QUERY="$QUERY user:$USER"
+    fi
+
+    if [[ -n "$VISIBILITY" ]]; then
+        QUERY="$QUERY is:$VISIBILITY"
+    fi
+
+    if [[ "$INCLUDE_FORKS" == false ]]; then
+        QUERY="$QUERY fork:false"
+    fi
+
+    # Execute search based on format
+    local SEARCH_OUTPUT
+    local SEARCH_EXIT_CODE
+
+    case $FORMAT in
+        table)
+            SEARCH_OUTPUT=$(gh search repos "$QUERY" --limit "$LIMIT" 2>&1) && SEARCH_EXIT_CODE=0 || SEARCH_EXIT_CODE=$?
+            ;;
+        json)
+            SEARCH_OUTPUT=$(gh search repos "$QUERY" --limit "$LIMIT" --json fullName,description,visibility,updatedAt,url 2>&1) && SEARCH_EXIT_CODE=0 || SEARCH_EXIT_CODE=$?
+            ;;
+        names)
+            SEARCH_OUTPUT=$(gh search repos "$QUERY" --limit "$LIMIT" --json fullName --jq '.[].fullName' 2>&1) && SEARCH_EXIT_CODE=0 || SEARCH_EXIT_CODE=$?
+            ;;
+        *)
+            echo "Error: Unknown format '$FORMAT'. Use table, json, or names." >&2
+            exit 1
+            ;;
+    esac
+
+    if [[ $SEARCH_EXIT_CODE -ne 0 ]]; then
+        if echo "$SEARCH_OUTPUT" | grep -qi "network\|connection\|timeout\|could not resolve host"; then
+            echo "Error: Network connectivity issue." >&2
+            echo "Check your internet connection and try again." >&2
+        elif echo "$SEARCH_OUTPUT" | grep -qi "rate limit"; then
+            echo "Error: GitHub API rate limit exceeded." >&2
+            echo "Wait a few minutes and try again." >&2
+        elif echo "$SEARCH_OUTPUT" | grep -qi "unauthorized\|401\|authentication"; then
+            echo "Error: Authentication failed or token expired." >&2
+            echo "Run 'gh auth login' to re-authenticate." >&2
+        else
+            echo "Error: Search failed." >&2
+            echo "$SEARCH_OUTPUT" >&2
+        fi
+        exit 1
+    fi
+
+    echo "$SEARCH_OUTPUT"
+}
+
+# ============================================================================
+# Main dispatcher
+# ============================================================================
+COMMAND="${1:-}"
+
+if [[ -z "$COMMAND" ]]; then
+    show_help
+    exit 0
+fi
+
+shift
+
+case "$COMMAND" in
+    addpath)
+        cmd_addpath
+        ;;
+    create-repo)
+        cmd_create_repo "$@"
+        ;;
+    search-repos)
+        cmd_search_repos "$@"
+        ;;
+    help|-h|--help)
+        show_help
+        ;;
+    *)
+        echo "Error: Unknown command '$COMMAND'" >&2
+        echo "Run 'mwc help' for usage information." >&2
+        exit 1
+        ;;
+esac
